@@ -3,10 +3,10 @@
 
 Run it before and after a sleep: the second run reports what happened in between.
 """
-import glob, json, os, re, time
+import glob, json, os, re, sys, time
 
 STATE = os.path.expanduser("~/.local/state/touch-power.json")
-TOUCH = "0000:00:16.4"
+CLIENT = "3e8d0870-271a-4208-8eb5-9acb9402ae04"  # the touch controller, as a client of mei_me
 IDLE_SECONDS = 10
 
 
@@ -16,6 +16,15 @@ def read(path, default="0"):
             return f.read().strip()
     except OSError:
         return default
+
+
+def find_touch():
+    """PCI address of the touch controller, for example 0000:00:16.4. It differs between models."""
+    for link in glob.glob(f"/sys/bus/mei/devices/*-{CLIENT}"):
+        address = os.path.basename(os.path.dirname(os.path.realpath(link)))
+        if os.path.exists(f"/sys/bus/pci/devices/{address}"):
+            return address
+    sys.exit("STOP: no touch controller found on this PC")
 
 
 def snapshot():
@@ -48,6 +57,7 @@ def iptsd_ticks():
     return total
 
 
+TOUCH = find_touch()
 charger = any(read(p) == "1" for p in glob.glob("/sys/class/power_supply/ADP*/online"))
 now = snapshot()
 try:
