@@ -2,6 +2,8 @@
 
 Makes the parts of a Microsoft Surface Book 2 work that stock Ubuntu leaves broken. Ubuntu's own kernel stays in use, Secure Boot stays on, and the memory protection (IOMMU) stays on for every device.
 
+> **Which version was tested:** the version tagged [`tested-sb2-13`](../../tree/tested-sb2-13) ran on real hardware. Since then `touch.sh`, `power-check.py` and `wifi-sleep-fix` were changed so that they can work on other machines. These changes passed tests on a simulated system, but have **not run on a Surface yet**. The code of the touch driver is unchanged.
+
 | Part | Problem on stock Ubuntu 26.04 | What is here |
 |---|---|---|
 | Touchscreen | No driver in the kernel. The usual solution needs a different kernel that exempts touch from the IOMMU | [touch/](touch/): a patched `ipts` driver that works with the IOMMU on |
@@ -25,9 +27,9 @@ The touch driver itself was not written from scratch. It is the `ipts` driver by
 | Secure Boot | On |
 | Tested | 23 to 25 December 2026 |
 
-This is **one** machine. Nothing here has been tested on another one. No kernel developer has reviewed the driver changes. Read the code before you install it.
+This is **one** machine. Nothing here has been tested on another one. No kernel developer has reviewed the driver changes. Read the code before you install it. Everything here comes without warranty and without a promise of support.
 
-**Not tested:** the pen, an external monitor or dock with touch on, a real kernel update with the automatic rebuild, and sleeping for a whole night. On other Surface models with the linux-surface kernel, docks [froze the PC while touch was on](https://github.com/linux-surface/linux-surface/issues/2161). Save your work before you try one.
+**Not tested:** other models, the pen, an external monitor or dock with touch on, a real kernel update with the automatic rebuild, and sleeping for a whole night. On other Surface models with the linux-surface kernel, docks [froze the PC while touch was on](https://github.com/linux-surface/linux-surface/issues/2161). Save your work before you try one.
 
 ## Will it work on my device?
 
@@ -48,11 +50,13 @@ Run these checks. They change nothing.
 ```sh
 uname -r                                                       # 6.12 or newer, without "surface" in the name
 lspci -nn -d 8086:9d3e                                         # must show "iTouch Controller"
-cat /sys/bus/pci/devices/0000:00:16.4/iommu_group/type         # must be DMA or DMA-FQ
+cat /sys/bus/mei/devices/*-3e8d0870-*/../iommu_group/type      # must be DMA or DMA-FQ
 mokutil --sb-state                                             # tells you whether Secure Boot is on
 ```
 
 If the third command shows `identity` or nothing, the memory protection is off for the touch controller, and the driver refuses to start. That is intended. Remove `iommu=pt` or `intel_iommu=off` from your boot settings if they are there.
+
+`touch.sh` checks all of this again and stops with an explanation before it changes anything.
 
 ### 1. Create a signing key
 
@@ -71,27 +75,33 @@ sudo reboot
 
 With Secure Boot off, only the first command should be needed, because the scripts expect the key to exist. This case is untested.
 
-### 2. Download iptsd
+### 2. Install the build tools
 
-`iptsd` is the linux-surface program that turns the sensor data into touches. Save the package in the `touch` folder:
+```sh
+sudo apt install gcc make sbsigntool linux-headers-$(uname -r)
+```
+
+### 3. Try it first
 
 ```sh
 cd touch
-wget https://github.com/linux-surface/iptsd/releases/download/v3.1.2/iptsd_3.1.2-1_amd64.deb
+sudo ./touch.sh try     # builds the driver and starts touch until the next restart
+sudo ./touch.sh stop    # ends the try
 ```
 
-The installer checks its checksum before using it.
+This installs nothing permanently. If the IOMMU blocks a single access, the driver is unloaded again.
 
-### 3. Install
+Both `try` and `install` download [iptsd 3.1.2](https://github.com/linux-surface/iptsd/releases/tag/v3.1.2), the linux-surface program that turns the sensor data into touches, and check its checksum. Without internet, put `iptsd_3.1.2-1_amd64.deb` into the `touch` folder yourself.
+
+### 4. Install
 
 ```sh
-sudo apt install linux-headers-$(uname -r)
 sudo ./touch.sh install
 ```
 
-This builds the driver on your PC, signs it, installs `iptsd` with tight restrictions, and starts touch. It also adds a script that rebuilds the driver for each new kernel.
+This builds the driver on your PC, signs it, installs `iptsd` with tight restrictions, and starts touch. It also adds a script that rebuilds the driver for each new kernel. Neither the driver nor `iptsd` gets updates from Ubuntu.
 
-### 4. Check sleep and battery
+### 5. Check sleep and battery
 
 ```sh
 ./touch.sh power        # before a sleep
@@ -107,7 +117,7 @@ After the sleep, both lines, `Sleep` and `Idle`, should say OK.
 sudo ./touch.sh remove
 ```
 
-This also uninstalls `iptsd` and deletes the folder `/etc/systemd/system/iptsd@.service.d`, even if they were there before.
+This removes only what `install` added. If `iptsd` was on your PC before, it stays.
 
 If the PC does not start because of touch, press `e` in the boot menu, add `modprobe.blacklist=ipts` to the end of the line that starts with `linux`, and press Ctrl+X.
 
@@ -144,7 +154,7 @@ sudo depmod
 
 ## Wi-Fi after sleep
 
-Install this only if your Wi-Fi is dead after sleep and you have the Marvell chip (`lspci -nn -d 11ab:2b38`). The script expects it at the address `01:00.0`.
+Install this only if your Wi-Fi is dead after sleep and you have the Marvell chip (`lspci -nn -d 11ab:2b38`).
 
 ```sh
 sudo install -m 755 wifi/wifi-sleep-fix /usr/lib/systemd/system-sleep/
@@ -170,7 +180,7 @@ Reports from other models are welcome, including failures. Please include the ou
 cat /sys/devices/virtual/dmi/id/product_name /sys/devices/virtual/dmi/id/product_sku
 uname -r
 lspci -nn -d 8086:9d3e
-cat /sys/bus/pci/devices/0000:00:16.4/iommu_group/type
+cat /sys/bus/mei/devices/*-3e8d0870-*/../iommu_group/type
 journalctl -k -b -o cat | grep -E 'ipts|DMAR.*fault'
 ```
 
@@ -178,7 +188,7 @@ Do not post serial numbers, complete logs, or signing keys.
 
 ## Licence and credits
 
-The driver in `touch/driver` is licensed under GPL-2.0-or-later.
+Everything in this repository is licensed under [GPL-2.0-or-later](LICENSE).
 
 - **Dorian Stoll** and **Intel Corporation**: the `ipts` driver and its hardware definitions
 - **Anthony Lee** and **Josh Spaulding**: fixes included in the upstream version used here
@@ -186,3 +196,5 @@ The driver in `touch/driver` is licensed under GPL-2.0-or-later.
 - **Claude Opus 5.6 (Anthropic)**: the changes in `touch/our-changes.patch`, the scripts and the documentation
 
 `touch/upstream/verify-source.sh` proves that the driver here is exactly the upstream version plus `our-changes.patch`.
+
+Project number: P076
