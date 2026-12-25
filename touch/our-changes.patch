@@ -1,0 +1,503 @@
+--- a/context.h
++++ b/context.h
+@@ -3,6 +3,9 @@
+  * Copyright (c) 2020-2023 Dorian Stoll
+  *
+  * Linux driver for Intel Precise Touch & Stylus
++ *
++ * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
++ * enabled. The changes are listed in our-changes.patch.
+  */
+ 
+ #ifndef IPTS_CONTEXT_H
+@@ -15,6 +18,7 @@
+ #include <linux/mutex.h>
+ #include <linux/sched.h>
+ #include <linux/types.h>
++#include <linux/workqueue.h>
+ 
+ #include "mei.h"
+ #include "resources.h"
+@@ -47,6 +51,14 @@
+ 	struct ipts_resources resources;
+ 
+ 	struct ipts_thread receiver_loop;
++
++	/*
++	 * Restarts the device after a mode switch. This is requested by userspace, but must not
++	 * run in the context of a process, where signals (e.g. from the freezer during suspend)
++	 * would interrupt the commands.
++	 */
++	struct work_struct restart_work;
++	int restart_result;
+ };
+ 
+ #endif /* IPTS_CONTEXT_H */
+--- a/control.c
++++ b/control.c
+@@ -3,6 +3,9 @@
+  * Copyright (c) 2020-2023 Dorian Stoll
+  *
+  * Linux driver for Intel Precise Touch & Stylus
++ *
++ * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
++ * enabled. The changes are listed in our-changes.patch.
+  */
+ 
+ #include <linux/delay.h>
+@@ -176,6 +179,11 @@
+ 	header = (struct ipts_data_header *)ipts->resources.descriptor.address;
+ 
+ 	if (header->type == IPTS_DATA_TYPE_DESCRIPTOR) {
++		/* The size comes from the device. */
++		if (header->size <= 8 ||
++		    header->size > ipts->resources.descriptor.size - sizeof(*header))
++			return -ERANGE;
++
+ 		ipts->descriptor.address = &header->data[8];
+ 		ipts->descriptor.size = header->size - 8;
+ 
+@@ -360,7 +368,12 @@
+ 
+ 	ipts->info = info;
+ 
+-	ret = ipts_resources_init(&ipts->resources, ipts->dev, info.data_size, info.feedback_size);
++	/*
++	 * The parent is the PCI device that performs the DMA. Allocating for it, instead of for
++	 * the MEI client, makes the DMA API create proper IOMMU mappings for these buffers.
++	 */
++	ret = ipts_resources_init(&ipts->resources, ipts->dev->parent, info.data_size,
++				  info.feedback_size);
+ 	if (ret) {
+ 		dev_err(ipts->dev, "Failed to allocate buffers: %d", ret);
+ 		return ret;
+@@ -426,6 +439,7 @@
+ static int _ipts_control_stop(struct ipts_context *ipts)
+ {
+ 	int ret = 0;
++	int err = 0;
+ 
+ 	if (!ipts)
+ 		return -EFAULT;
+@@ -436,42 +450,39 @@
+ 	ret = ipts_receiver_stop(ipts);
+ 	if (ret) {
+ 		dev_err(ipts->dev, "Failed to stop receiver: %d\n", ret);
+-		return ret;
+ 	}
+ 
+-	ret = ipts_resources_free(&ipts->resources);
+-	if (ret) {
+-		dev_err(ipts->dev, "Failed to free resources: %d\n", ret);
+-		return ret;
+-	}
++	/* The receiver thread has exited, so always continue with the cleanup. */
++	err = ipts_resources_free(&ipts->resources);
++	if (err)
++		dev_err(ipts->dev, "Failed to free resources: %d\n", err);
+ 
+-	return 0;
++	return ret ? ret : err;
+ }
+ 
+ int ipts_control_stop(struct ipts_context *ipts)
+ {
+ 	int ret = 0;
++	int err = 0;
+ 
+ 	ret = _ipts_control_stop(ipts);
+-	if (ret)
+-		return ret;
+ 
+-	ret = ipts_hid_free(ipts);
+-	if (ret) {
+-		dev_err(ipts->dev, "Failed to free HID device: %d\n", ret);
+-		return ret;
+-	}
++	/* Must always happen: the HID device holds a pointer to ipts, which is freed next. */
++	err = ipts_hid_free(ipts);
++	if (err)
++		dev_err(ipts->dev, "Failed to free HID device: %d\n", err);
+ 
+-	return 0;
++	return ret ? ret : err;
+ }
+ 
+ int ipts_control_restart(struct ipts_context *ipts)
+ {
+ 	int ret = 0;
+ 
++	/* Stopping always cleans up, even if it reports an error, so starting again is safe. */
+ 	ret = _ipts_control_stop(ipts);
+ 	if (ret)
+-		return ret;
++		dev_warn(ipts->dev, "Restarting after a failed stop: %d\n", ret);
+ 
+ 	/*
+ 	 * Wait a second to give the sensor time to fully shut down.
+--- a/eds1.c
++++ b/eds1.c
+@@ -3,6 +3,9 @@
+  * Copyright (c) 2023 Dorian Stoll
+  *
+  * Linux driver for Intel Precise Touch & Stylus
++ *
++ * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
++ * enabled. The changes are listed in our-changes.patch.
+  */
+ 
+ #include <linux/err.h>
+@@ -10,6 +13,7 @@
+ #include <linux/hid.h>
+ #include <linux/slab.h>
+ #include <linux/types.h>
++#include <linux/workqueue.h>
+ 
+ #include "context.h"
+ #include "control.h"
+@@ -54,12 +58,22 @@
+ 	if (!ipts)
+ 		return -EFAULT;
+ 
++	/* The value comes from userspace. */
++	if (mode != IPTS_MODE_EVENT && mode != IPTS_MODE_POLL)
++		return -EINVAL;
++
+ 	if (ipts->mode == mode)
+ 		return 0;
+ 
+ 	ipts->mode = mode;
+ 
+-	ret = ipts_control_restart(ipts);
++	/* Fails if the driver is being removed. Otherwise wait, so that the caller gets the result. */
++	if (!queue_work(system_long_wq, &ipts->restart_work))
++		return -EBUSY;
++
++	flush_work(&ipts->restart_work);
++
++	ret = READ_ONCE(ipts->restart_result);
+ 	if (ret)
+ 		dev_err(ipts->dev, "Failed to switch modes: %d\n", ret);
+ 
+--- a/hid.c
++++ b/hid.c
+@@ -3,6 +3,9 @@
+  * Copyright (c) 2022-2023 Dorian Stoll
+  *
+  * Linux driver for Intel Precise Touch & Stylus
++ *
++ * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
++ * enabled. The changes are listed in our-changes.patch.
+  */
+ 
+ #include <linux/completion.h>
+@@ -140,6 +143,10 @@
+ 	if (header->size == 0)
+ 		return 0;
+ 
++	/* The size comes from the device. */
++	if (header->size > ipts->resources.data[buffer].size - sizeof(*header))
++		return -ERANGE;
++
+ 	if (header->type == IPTS_DATA_TYPE_HID)
+ 		return hid_input_report(ipts->hid, HID_INPUT_REPORT, header->data, header->size, 1);
+ 
+@@ -174,6 +181,7 @@
+ int ipts_hid_init(struct ipts_context *ipts, struct ipts_device_info info)
+ {
+ 	int ret = 0;
++	struct hid_device *hid = NULL;
+ 
+ 	if (!ipts)
+ 		return -EFAULT;
+@@ -181,14 +189,13 @@
+ 	if (ipts->hid)
+ 		return 0;
+ 
+-	ipts->hid = hid_allocate_device();
+-	if (IS_ERR(ipts->hid)) {
+-		int err = PTR_ERR(ipts->hid);
+-
+-		dev_err(ipts->dev, "Failed to allocate HID device: %d\n", err);
+-		return err;
++	hid = hid_allocate_device();
++	if (IS_ERR(hid)) {
++		dev_err(ipts->dev, "Failed to allocate HID device: %ld\n", PTR_ERR(hid));
++		return PTR_ERR(hid);
+ 	}
+ 
++	ipts->hid = hid;
+ 	ipts->hid->driver_data = ipts;
+ 	ipts->hid->dev.parent = ipts->dev;
+ 	ipts->hid->ll_driver = &ipts_hid_driver;
+@@ -202,8 +209,8 @@
+ 
+ 	ret = hid_add_device(ipts->hid);
+ 	if (ret) {
++		/* Freed by ipts_control_stop(), once the receiver thread can no longer use it. */
+ 		dev_err(ipts->dev, "Failed to add HID device: %d\n", ret);
+-		ipts_hid_free(ipts);
+ 		return ret;
+ 	}
+ 
+--- a/main.c
++++ b/main.c
+@@ -3,12 +3,15 @@
+  * Copyright (c) 2020-2023 Dorian Stoll
+  *
+  * Linux driver for Intel Precise Touch & Stylus
++ *
++ * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
++ * enabled. The changes are listed in our-changes.patch.
+  */
+ 
+ #include <linux/completion.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+-#include <linux/dma-mapping.h>
++#include <linux/iommu-dma.h>
+ #include <linux/mei_cl_bus.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+@@ -16,6 +19,7 @@
+ #include <linux/slab.h>
+ #include <linux/stddef.h>
+ #include <linux/types.h>
++#include <linux/workqueue.h>
+ 
+ #include "context.h"
+ #include "control.h"
+@@ -28,15 +32,11 @@
+  */
+ #define IPTS_ID UUID_LE(0x3e8d0870, 0x271a, 0x4208, 0x8e, 0xb5, 0x9a, 0xcb, 0x94, 0x02, 0xae, 0x04)
+ 
+-static int ipts_set_dma_mask(struct mei_cl_device *cldev)
++static void ipts_restart_work(struct work_struct *work)
+ {
+-	if (!cldev)
+-		return -EFAULT;
++	struct ipts_context *ipts = container_of(work, struct ipts_context, restart_work);
+ 
+-	if (!dma_coerce_mask_and_coherent(&cldev->dev, DMA_BIT_MASK(64)))
+-		return 0;
+-
+-	return dma_coerce_mask_and_coherent(&cldev->dev, DMA_BIT_MASK(32));
++	WRITE_ONCE(ipts->restart_result, ipts_control_restart(ipts));
+ }
+ 
+ static int ipts_probe(struct mei_cl_device *cldev, const struct mei_cl_device_id *id)
+@@ -47,10 +47,13 @@
+ 	if (!cldev)
+ 		return -EFAULT;
+ 
+-	ret = ipts_set_dma_mask(cldev);
+-	if (ret) {
+-		dev_err(&cldev->dev, "Failed to set DMA mask for IPTS: %d\n", ret);
+-		return ret;
++	/*
++	 * Only run while the IOMMU limits the touch controller to the buffers of this driver.
++	 * Never fall back to unrestricted memory access.
++	 */
++	if (!use_dma_iommu(cldev->dev.parent)) {
++		dev_err(&cldev->dev, "IOMMU protection is off for this device, refusing to start\n");
++		return -EPERM;
+ 	}
+ 
+ 	ret = mei_cldev_enable(cldev);
+@@ -68,6 +71,7 @@
+ 	ret = ipts_mei_init(&ipts->mei, cldev);
+ 	if (ret) {
+ 		dev_err(&cldev->dev, "Failed to init MEI bus logic: %d\n", ret);
++		mei_cldev_disable(cldev);
+ 		return ret;
+ 	}
+ 
+@@ -76,12 +80,16 @@
+ 
+ 	mutex_init(&ipts->feature_lock);
+ 	init_completion(&ipts->feature_event);
++	INIT_WORK(&ipts->restart_work, ipts_restart_work);
+ 
+ 	mei_cldev_set_drvdata(cldev, ipts);
+ 
+ 	ret = ipts_control_start(ipts);
+ 	if (ret) {
+ 		dev_err(&cldev->dev, "Failed to start IPTS: %d\n", ret);
++		disable_work_sync(&ipts->restart_work);
++		ipts_control_stop(ipts);
++		mei_cldev_disable(cldev);
+ 		return ret;
+ 	}
+ 
+@@ -100,6 +108,9 @@
+ 
+ 	ipts = mei_cldev_get_drvdata(cldev);
+ 
++	/* Wait for a running restart and prevent new ones, so that nothing starts the device again. */
++	disable_work_sync(&ipts->restart_work);
++
+ 	ret = ipts_control_stop(ipts);
+ 	if (ret)
+ 		dev_err(&cldev->dev, "Failed to stop IPTS: %d\n", ret);
+--- a/mei.c
++++ b/mei.c
+@@ -3,6 +3,9 @@
+  * Copyright (c) 2023 Dorian Stoll
+  *
+  * Linux driver for Intel Precise Touch & Stylus
++ *
++ * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
++ * enabled. The changes are listed in our-changes.patch.
+  */
+ 
+ #include <linux/device.h>
+@@ -142,7 +145,7 @@
+ 
+ int ipts_mei_send(struct ipts_mei *mei, void *data, size_t length)
+ {
+-	int ret = 0;
++	ssize_t ret = 0;
+ 
+ 	if (!mei)
+ 		return -EFAULT;
+@@ -153,9 +156,12 @@
+ 	if (!data)
+ 		return -EFAULT;
+ 
+-	do {
+-		ret = mei_cldev_send(mei->cldev, (u8 *)data, length);
+-	} while (ret == -EINTR);
++	/*
++	 * Bounded, so that suspend can never wait forever. An interrupted send is not retried:
++	 * the message is already queued and would go out twice, and with a pending signal every
++	 * retry would fail again, so the task could never be frozen for suspend.
++	 */
++	ret = mei_cldev_send_timeout(mei->cldev, (u8 *)data, length, IPTS_MEI_SEND_TIMEOUT);
+ 
+ 	if (ret < 0)
+ 		return ret;
+--- a/mei.h
++++ b/mei.h
+@@ -3,6 +3,9 @@
+  * Copyright (c) 2023 Dorian Stoll
+  *
+  * Linux driver for Intel Precise Touch & Stylus
++ *
++ * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
++ * enabled. The changes are listed in our-changes.patch.
+  */
+ 
+ #ifndef IPTS_MEI_H
+@@ -16,6 +19,11 @@
+ 
+ #include "spec-device.h"
+ 
++/*
++ * How many milliseconds sending a command may take at most.
++ */
++#define IPTS_MEI_SEND_TIMEOUT 1000
++
+ struct ipts_mei_message {
+ 	struct list_head list;
+ 	struct ipts_response rsp;
+--- a/receiver.c
++++ b/receiver.c
+@@ -3,6 +3,9 @@
+  * Copyright (c) 2020-2023 Dorian Stoll
+  *
+  * Linux driver for Intel Precise Touch & Stylus
++ *
++ * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
++ * enabled. The changes are listed in our-changes.patch.
+  */
+ 
+ #include <linux/delay.h>
+@@ -150,7 +153,10 @@
+ 	dev_info(ipts->dev, "IPTS running in poll mode\n");
+ 
+ 	while (true) {
+-		if (ipts_thread_should_stop(thread)) {
++		/* Sample once per pass, so that the loop never exits without requesting a flush. */
++		bool stop = ipts_thread_should_stop(thread);
++
++		if (stop) {
+ 			ret = ipts_control_request_flush(ipts);
+ 			if (ret) {
+ 				dev_err(ipts->dev, "Failed to request flush: %d\n", ret);
+@@ -180,7 +186,7 @@
+ 			lastdb++;
+ 		}
+ 
+-		if (ipts_thread_should_stop(thread))
++		if (stop)
+ 			break;
+ 
+ 		ipts_receiver_backoff(last, 5);
+--- a/resources.c
++++ b/resources.c
+@@ -3,6 +3,9 @@
+  * Copyright (c) 2020-2023 Dorian Stoll
+  *
+  * Linux driver for Intel Precise Touch & Stylus
++ *
++ * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
++ * enabled. The changes are listed in our-changes.patch.
+  */
+ 
+ #include <linux/dma-mapping.h>
+@@ -75,7 +78,7 @@
+ 	if (ret)
+ 		goto err;
+ 
+-	ret = ipts_resources_alloc_buffer(&res->workqueue, dev, sizeof(u32));
++	ret = ipts_resources_alloc_buffer(&res->workqueue, dev, IPTS_WORKQUEUE_SIZE);
+ 	if (ret)
+ 		goto err;
+ 
+--- a/thread.c
++++ b/thread.c
+@@ -3,12 +3,16 @@
+  * Copyright (c) 2023 Dorian Stoll
+  *
+  * Linux driver for Intel Precise Touch & Stylus
++ *
++ * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
++ * enabled. The changes are listed in our-changes.patch.
+  */
+ 
+ #include <linux/completion.h>
+ #include <linux/err.h>
+ #include <linux/kthread.h>
+ #include <linux/mutex.h>
++#include <linux/sched/task.h>
+ 
+ #include "thread.h"
+ 
+@@ -53,7 +57,17 @@
+ 	thread->threadfn = threadfn;
+ 
+ 	thread->thread = kthread_run(ipts_thread_runner, thread, name);
+-	return PTR_ERR_OR_ZERO(thread->thread);
++	if (IS_ERR(thread->thread)) {
++		int ret = PTR_ERR(thread->thread);
++
++		thread->thread = NULL;
++		return ret;
++	}
++
++	/* The thread exits on its own, so keep its task_struct until ipts_thread_stop(). */
++	get_task_struct(thread->thread);
++
++	return 0;
+ }
+ 
+ int ipts_thread_stop(struct ipts_thread *thread)
+@@ -74,7 +88,7 @@
+ 	wmb();
+ 
+ 	wait_for_completion(&thread->done);
+-	ret = kthread_stop(thread->thread);
++	ret = kthread_stop_put(thread->thread);
+ 
+ 	thread->thread = NULL;
+ 	thread->data = NULL;

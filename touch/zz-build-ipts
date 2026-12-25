@@ -1,0 +1,28 @@
+#!/bin/sh
+# Installed in /etc/kernel/postinst.d and /etc/kernel/header_postinst.d (root, mode 755).
+# Builds and signs the ipts touch driver, and only that one, for each new kernel.
+# Never fails the kernel installation: problems are only reported.
+K="${1:-$(uname -r)}"
+ROOT="${IPTS_ROOT:-/lib/modules}"
+SRC="${IPTS_SRC:-/usr/local/src/ipts}"
+MOK="${IPTS_MOK:-/var/lib/shim-signed/mok}"
+DST="$ROOT/$K/updates/ipts.ko"
+
+warn() { echo "ipts touch driver: $*" >&2; exit 0; }
+
+[ -e "$DST" ] && exit 0
+[ -e "/lib/modules/$K/build/Module.symvers" ] || warn "headers for $K not there yet, skipped"
+[ -r "$MOK/MOK.priv" ] && [ -r "$MOK/MOK.der" ] || warn "signing key missing, skipped"
+
+TMP=$(mktemp -d) || warn "cannot create a temporary folder"
+trap 'rm -rf "$TMP"' EXIT
+cp "$SRC"/* "$TMP/" || warn "driver source missing"
+make -C "/lib/modules/$K/build" M="$TMP" CONFIG_HID_IPTS=m modules > "$TMP/log" 2>&1 ||
+  { tail -n 15 "$TMP/log" >&2; warn "build for $K failed, touch will not work with this kernel"; }
+strip --strip-debug "$TMP/ipts.ko" || warn "strip failed"
+kmodsign sha512 "$MOK/MOK.priv" "$MOK/MOK.der" "$TMP/ipts.ko" || warn "signing failed"
+mkdir -p "$ROOT/$K/updates" && install -m 644 "$TMP/ipts.ko" "$DST.tmp" && mv "$DST.tmp" "$DST" ||
+  { rm -f "$DST.tmp"; warn "cannot install driver"; }
+[ -n "$IPTS_ROOT" ] || depmod "$K" || warn "depmod failed"
+echo "ipts touch driver built and signed for $K"
+exit 0

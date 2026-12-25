@@ -1,0 +1,24 @@
+#!/bin/sh
+# Install as /etc/kernel/postinst.d/zz-sign-ipu3-imgu (root, mode 755).
+# Signs Ubuntu's own ipu3-imgu camera driver with the local MOK for each new kernel.
+# Never fails the kernel installation: problems are only reported.
+K="${1:-$(uname -r)}"
+ROOT="${SIGN_ROOT:-/lib/modules}"
+MOK="${SIGN_MOK:-/var/lib/shim-signed/mok}"
+SRC="$ROOT/$K/kernel/drivers/staging/media/ipu3/ipu3-imgu.ko.zst"
+DST="$ROOT/$K/updates/ipu3-imgu.ko"
+
+warn() { echo "ipu3-imgu signing: $*" >&2; exit 0; }
+
+[ -f "$SRC" ] || warn "no driver found for $K, skipped"
+[ -r "$MOK/MOK.priv" ] && [ -r "$MOK/MOK.der" ] || warn "signing key missing, skipped"
+
+mkdir -p "$ROOT/$K/updates" || warn "cannot create updates folder"
+TMP="$DST.tmp"
+trap 'rm -f "$TMP"' EXIT
+zstd -dcq "$SRC" > "$TMP" || warn "cannot unpack driver"
+kmodsign sha512 "$MOK/MOK.priv" "$MOK/MOK.der" "$TMP" || warn "signing failed"
+chmod 644 "$TMP" && mv "$TMP" "$DST" || warn "cannot install driver"
+[ -n "$SIGN_ROOT" ] || depmod "$K" || warn "depmod failed"
+echo "ipu3-imgu signed for $K"
+exit 0

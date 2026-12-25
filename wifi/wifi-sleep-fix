@@ -1,0 +1,16 @@
+#!/bin/sh
+# Install as /usr/lib/systemd/system-sleep/wifi-sleep-fix (root, mode 755).
+# The Marvell 88W8897 Wi-Fi chip does not survive sleep on the Surface Book 2:
+# keep it out of deep power-off and unload its driver while the PC sleeps.
+DEV=/sys/bus/pci/devices/0000:01:00.0
+
+case "$1" in
+  pre)
+    [ -w "$DEV/d3cold_allowed" ] && echo 0 > "$DEV/d3cold_allowed"
+    modprobe -r mwifiex_pcie && echo "wifi-sleep-fix: driver unloaded"
+    ;;
+  post)
+    modprobe mwifiex_pcie && echo "wifi-sleep-fix: driver loaded"
+    ;;
+esac
+exit 0

@@ -1,0 +1,20 @@
+# Downloads and build results
+*.deb
+*.ko
+*.o
+*.cmd
+*.mod
+*.mod.c
+Module.symvers
+modules.order
+
+# Signing keys: never publish
+MOK*
+*.priv
+*.der
+*.pem
+
+# Pictures from the cameras and raw data
+*.png
+*.raw
+*.log
