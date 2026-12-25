@@ -242,24 +242,25 @@
  
 --- a/main.c
 +++ b/main.c
-@@ -3,12 +3,15 @@
+@@ -3,12 +3,17 @@
   * Copyright (c) 2020-2023 Dorian Stoll
   *
   * Linux driver for Intel Precise Touch & Stylus
 + *
 + * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
 + * enabled. The changes are listed in our-changes.patch.
++ * Modified 2026-12-25 by Claude Opus 5.6: include order only, no change to the code.
   */
  
  #include <linux/completion.h>
  #include <linux/delay.h>
  #include <linux/device.h>
--#include <linux/dma-mapping.h>
+ #include <linux/dma-mapping.h>
 +#include <linux/iommu-dma.h>
  #include <linux/mei_cl_bus.h>
  #include <linux/mod_devicetable.h>
  #include <linux/module.h>
-@@ -16,6 +19,7 @@
+@@ -16,6 +21,7 @@
  #include <linux/slab.h>
  #include <linux/stddef.h>
  #include <linux/types.h>
@@ -267,7 +268,7 @@
  
  #include "context.h"
  #include "control.h"
-@@ -28,15 +32,11 @@
+@@ -28,15 +34,11 @@
   */
  #define IPTS_ID UUID_LE(0x3e8d0870, 0x271a, 0x4208, 0x8e, 0xb5, 0x9a, 0xcb, 0x94, 0x02, 0xae, 0x04)
  
@@ -286,7 +287,7 @@
  }
  
  static int ipts_probe(struct mei_cl_device *cldev, const struct mei_cl_device_id *id)
-@@ -47,10 +47,13 @@
+@@ -47,10 +49,13 @@
  	if (!cldev)
  		return -EFAULT;
  
@@ -304,7 +305,7 @@
  	}
  
  	ret = mei_cldev_enable(cldev);
-@@ -68,6 +71,7 @@
+@@ -68,6 +73,7 @@
  	ret = ipts_mei_init(&ipts->mei, cldev);
  	if (ret) {
  		dev_err(&cldev->dev, "Failed to init MEI bus logic: %d\n", ret);
@@ -312,7 +313,7 @@
  		return ret;
  	}
  
-@@ -76,12 +80,16 @@
+@@ -76,12 +82,16 @@
  
  	mutex_init(&ipts->feature_lock);
  	init_completion(&ipts->feature_event);
@@ -329,7 +330,7 @@
  		return ret;
  	}
  
-@@ -100,6 +108,9 @@
+@@ -100,6 +110,9 @@
  
  	ipts = mei_cldev_get_drvdata(cldev);
  

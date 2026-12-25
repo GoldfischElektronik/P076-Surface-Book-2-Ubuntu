@@ -6,11 +6,13 @@
  *
  * Modified 2026-12-23 by Claude Opus 5.6 (Anthropic), an AI model, for use with the IOMMU
  * enabled. The changes are listed in our-changes.patch.
+ * Modified 2026-12-25 by Claude Opus 5.6: include order only, no change to the code.
  */
 
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/dma-mapping.h>
 #include <linux/iommu-dma.h>
 #include <linux/mei_cl_bus.h>
 #include <linux/mod_devicetable.h>
